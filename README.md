@@ -1,0 +1,86 @@
+# sps-mcp — SPS Commerce Testing & Certification MCP server
+
+## Instructions for Claude (installing this for a user)
+
+If a user points you at this repository and asks to install or set up the SPS MCP:
+
+1. Clone it somewhere permanent (not a temp dir), e.g. `~/tools/sps-mcp`, then run `./install.sh`
+   from inside the clone (macOS, Linux, WSL, or Windows Git Bash). On Windows PowerShell follow the
+   manual steps under *Setup* instead.
+2. If the script reports missing Chromium libraries on Linux, ask the user to run the printed
+   `sudo apt-get install ...` line themselves, then re-run `./install.sh`.
+3. Confirm registration with `claude mcp get sps` (status should be Connected).
+4. Tell the user to restart Claude Code (or run `/mcp`) so the `sps` tools load, then to say
+   "log me in to SPS". That runs the `sps_login` tool: a browser window opens with the real SPS
+   login page and the user signs in there. Never ask the user for their SPS password in chat.
+5. Verify with the `sps_auth_status` and `sps_list_partners` tools.
+
+Requirements: Python 3.11+, Claude Code (desktop or CLI), an SPS Commerce user account.
+
+Lets Claude read SPS Commerce Testing & Certification (partners, workflow steps, test setup data,
+EDI specs, scenarios, submission results and validation errors) without opening the SPS UI.
+Endpoint reference: `SPS_ENDPOINTS.md`.
+
+## Setup
+
+```bash
+git clone <repo-url> sps-mcp && cd sps-mcp
+./install.sh          # venv, deps, Chromium, `claude mcp add --scope user sps`
+```
+
+Windows PowerShell (no Git Bash):
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -e .
+.venv\Scripts\playwright install chromium
+claude mcp add --scope user sps -- "$PWD\.venv\Scripts\sps-mcp.exe"
+```
+Linux/WSL only, once: `sudo apt-get install -y libnspr4 libnss3 libasound2t64`.
+
+Then in Claude Code say "log me in to SPS". Claude calls `sps_login`, a browser window opens with
+the SPS login page, the user signs in (credentials never pass through Claude), and the token is stored.
+
+## Authentication
+
+SPS uses an Auth0 single-page-app client (PKCE only; device-code and password grants are disabled,
+localhost redirects are rejected). So the server logs in through a real browser once:
+
+1. `sps_login` tool (or `.venv/bin/python -m sps_mcp login`) opens Chromium on commerce.spscommerce.com.
+2. You sign in. The server captures the `POST /oauth/token` response (access + refresh token).
+3. Tokens are stored in `~/.config/sps-mcp/tokens.json` (mode 600). The browser profile is kept in
+   `~/.config/sps-mcp/browser-profile` so the Auth0 SSO session persists.
+4. Every call then uses the cached token. Near expiry (1h) it refreshes with the refresh token;
+   if that fails it retries a headless silent login via the saved profile; if that fails too the tool
+   returns `NOT LOGGED IN` and asks for `sps_login`.
+
+## Tools
+
+| Tool | What it returns |
+|---|---|
+| `sps_auth_status` | Token validity, org, seconds left |
+| `sps_login` | Opens the browser login and stores tokens |
+| `sps_whoami` | User / org / company_uid / T&C permissions |
+| `sps_list_partners` | All retailer testing setups with status, progress, deadline |
+| `sps_get_setup` | One setup: counts, dates, the 9 workflow steps, alerts |
+| `sps_get_setup_details` | Step 2: contact, vendor #, our & retailer test ISA/GS, AS2 connection |
+| `sps_get_test_data` | Step 4: required company fields and the test items |
+| `sps_list_specs` / `sps_download_spec` | Retailer spec PDFs (download + text extraction) |
+| `sps_list_scenarios` | Test plan grouped by scenario, filterable by doctype/status |
+| `sps_scenario_results` | Every attempt for a scenario+doctype with error text |
+| `sps_parcel` | One document: structured errors + raw X12 |
+| `sps_failures` | Digest of latest attempt + errors for every non-passing document |
+| `sps_inbound_po` | Raw X12 of the 850/860 SPS sent us, by PO number |
+
+`partner` accepts a name fragment (`target`) or a numeric `tc_setup_uid`.
+
+All endpoints are read-only; no write endpoint has been captured yet (acknowledging specs,
+saving setup details, editing item data). Record those UI actions in a HAR to add them.
+
+## Troubleshooting
+
+- **`NOT LOGGED IN`** from any tool: run `sps_login` (or `.venv/bin/python -m sps_mcp login`).
+- **Login window never appears** on Linux/WSL: Chromium libraries missing (see Setup) or no display.
+- **Token keeps expiring**: SPS access tokens last 1 hour; refresh is automatic when a refresh token was
+  captured (`sps_auth_status` shows `has_refresh_token`). If false, run `sps_login` again.
+- **Wrong company**: tokens are per SPS user/org. Delete `~/.config/sps-mcp/tokens.json` and log in again.
+- **Update**: `git pull` in the clone; the editable install picks up changes on the next Claude Code start.
