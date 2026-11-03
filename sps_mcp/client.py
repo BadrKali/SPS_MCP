@@ -25,21 +25,29 @@ class SpsClient:
         self._setups_cache: tuple[float, list] | None = None
 
     # ---- transport -------------------------------------------------------
-    def _get(self, url: str, params: dict | None = None, _retry: bool = True) -> Any:
+    def _request(self, method: str, url: str, params: dict | None = None,
+                 json: Any = None, _retry: bool = True) -> Any:
         tok = auth.get_token()
-        r = self._http.get(url, params=params, headers={"authorization": f"Bearer {tok.access_token}"})
+        r = self._http.request(method, url, params=params, json=json,
+                               headers={"authorization": f"Bearer {tok.access_token}"})
         if r.status_code == 401 and _retry:
             # token rejected: force refresh/silent login once and retry
             try:
                 auth.refresh(tok) if tok.refresh_token else auth.silent_login()
             except auth.NeedsLogin:
                 auth.silent_login()
-            return self._get(url, params, _retry=False)
+            return self._request(method, url, params, json, _retry=False)
         if r.status_code == 404:
             raise SpsError(f"not found: {url} -> {r.text[:200]}")
         if r.status_code >= 400:
             raise SpsError(f"HTTP {r.status_code} on {url}: {r.text[:300]}")
         return r.json()
+
+    def _get(self, url: str, params: dict | None = None) -> Any:
+        return self._request("GET", url, params=params)
+
+    def _post(self, url: str, json: Any) -> Any:
+        return self._request("POST", url, json=json)
 
     # ---- identity ----------------------------------------------------------
     def me(self) -> dict:
@@ -112,6 +120,12 @@ class SpsClient:
     # ---- testing -----------------------------------------------------------
     def scenarios(self, setup_uid: int) -> dict:
         return self._get(f"{API}/setup/v6/{setup_uid}/scenarios")
+
+    def submit_scenarios(self, setup_uid: int, scenarios: list[dict]) -> dict:
+        """Ask SPS to (re)dispatch inbound test documents to us. Each item:
+        {omm_name, doctype, capability_uid} as found on the rows of scenarios().
+        Returns {"exported": n}."""
+        return self._post(f"{API}/setup/v4/{setup_uid}/scenarios/submit", {"scenarios": scenarios})
 
     def results(self, setup_uid: int, omm_name: str, doctype: str) -> list[dict]:
         return self._get(f"{API}/setup/v3/{setup_uid}/{quote(omm_name)}/document/{doctype}/results")["document_results"]

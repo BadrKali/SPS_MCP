@@ -70,6 +70,7 @@ localhost redirects are rejected). So the server logs in through a real browser 
 | `sps_parcel` | One document: structured errors + raw X12 |
 | `sps_failures` | Digest of latest attempt + errors for every non-passing document |
 | `sps_inbound_po` | Raw X12 of the 850/860 SPS sent us, by PO number |
+| `sps_send_test_docs` | Ask SPS to send / re-send inbound test 850s or 860s to our EDI connection (the portal's "Send test data") |
 
 `partner` accepts a name fragment (`target`) or a numeric `tc_setup_uid`.
 

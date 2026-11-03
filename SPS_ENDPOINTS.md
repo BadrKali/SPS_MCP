@@ -13,7 +13,7 @@ organisation testing against one retailer setup. All endpoints verified live wit
   (`iat`→`exp`). The token response includes a `refresh_token`, so a skill can refresh
   with `grant_type=refresh_token` instead of re-logging in.
 - Only `Accept: application/json` is otherwise needed. Browser sends `x-request-id` (nanoid) — optional.
-- All tnc-bridge endpoints observed are **GET** only (`allow: GET, HEAD, OPTIONS`). No writes were captured.
+- Almost all tnc-bridge endpoints are **GET**. The one write captured so far is `POST .../scenarios/submit` (dispatch inbound test documents), see below.
 
 ## ID map (how the IDs chain)
 
@@ -59,7 +59,8 @@ organisation testing against one retailer setup. All endpoints verified live wit
 ### Scenarios / test results (the core of testing)
 | Method | Path | Returns |
 |---|---|---|
-| GET | `/setup/v6/{tc_setup_uid}/scenarios` | `{user, scenarios:[…48], unmatched, display_send_all, company_item_completeness}`. Each scenario: `omm_name`, `doctype` (850/855/856/810/860), `docname`, `status` (`PASS` / `IN PROCESS`), `result_count`, `pass_result_uid`, `pass_date`, `document_id` (PO#), `dispatch_status` (inbound docs only: `completed` / `doc_error`), `tc_document_config_uid`, `model_name`, `doc_flags` |
+| GET | `/setup/v6/{tc_setup_uid}/scenarios` | `{user, scenarios:[…48], unmatched, display_send_all, company_item_completeness}`. Each scenario: `omm_name`, `doctype` (850/855/856/810/860), `docname`, `status` (`PASS` / `IN PROCESS`), `result_count`, `pass_result_uid`, `pass_date`, `document_id` (PO#), `dispatch_status` (inbound docs only: `completed` / `doc_error`), `capability_uid` (needed for submit), `tc_document_config_uid`, `model_name`, `doc_flags` |
+| POST | `/setup/v4/{tc_setup_uid}/scenarios/submit` | Body `{"scenarios":[{"omm_name","doctype":"850","capability_uid"}]}` (values copied from the scenario row). Asks SPS to (re)send those inbound test documents (850/860) to the vendor's EDI connection = the portal's "Send test data" / "Send All" button. Returns `{"exported": n}`. Outbound docs (855/856/810) are never submitted here; the vendor sends them over EDI. |
 | GET | `/setup/v3/{tc_setup_uid}/{omm_name url-encoded}/document/{doctype}/results` | `{document_results:[…], user}` — every attempt for that scenario+doctype, newest first. Each: `parcel_uid`, `status` (`PASS`/`FAIL`/`IN PROCESS`), `document_id`, `errors` (newline-joined string or null), `mailbag_mdn`, created/updated_date |
 | GET | `/parcel/{parcel_uid}` | `{user, parcel_details:{doctype, doc_name, omm_name, status, errors:[{error-text, error-type}], data, edi_x12_text, updated_date, setup_scenario_count}}` — the raw X12 of what we sent (outbound) or what SPS sent us (inbound 850/860), plus structured errors |
 | GET | `/parcel/v2/{tc_setup_uid}/errors` | `{error_parcels:[]}` — parcels in error across the setup |

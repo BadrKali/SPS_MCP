@@ -21,7 +21,10 @@ mcp = MCPServer(
         "Tools for SPS Commerce Testing & Certification (vendor side). Start with sps_auth_status; "
         "if not logged in call sps_login (opens a browser window for the user). Partners are 'setups'; "
         "identify them by name fragment (e.g. 'target') or numeric tc_setup_uid. "
-        "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list."
+        "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list. "
+        "Inbound test documents (850/860) are sent BY SPS to the vendor: use sps_send_test_docs to "
+        "(re)dispatch them. Outbound documents (855/856/810) are sent through the vendor's own EDI "
+        "connection, never through this server."
     ),
 )
 _client: Optional[SpsClient] = None
@@ -254,6 +257,47 @@ def sps_scenario_results(partner: str, scenario: str, doctype: str) -> str:
     return _j({"scenario": exact, "doctype": doctype, "attempts": [
         {k: r.get(k) for k in ("parcel_uid", "status", "document_id", "created_date", "updated_date", "errors")}
         for r in rows]})
+
+
+INBOUND_DOCTYPES = ("850", "860")
+
+
+@mcp.tool()
+@_guard
+def sps_send_test_docs(partner: str, scenario: str = "", doctype: str = "850",
+                       all_scenarios: bool = False, dry_run: bool = False) -> str:
+    """Ask SPS to send (or re-send) inbound test documents (850 / 860) to our EDI connection.
+    This is the 'Send test data' action of the T&C portal. Select one scenario with a unique
+    omm_name fragment, or all_scenarios=True to send every scenario of that doctype
+    (like the portal's 'Send All'). dry_run=True only shows what would be sent.
+    Outbound documents (855/856/810) cannot be sent here; they go through the vendor's EDI channel."""
+    if doctype not in INBOUND_DOCTYPES:
+        return (f"doctype {doctype} is outbound (sent by us to SPS through our EDI connection); "
+                f"only {', '.join(INBOUND_DOCTYPES)} can be dispatched by SPS.")
+    if not scenario and not all_scenarios:
+        return "give a scenario name fragment, or all_scenarios=True"
+    c = client()
+    uid = c.find_setup(partner)["tc_setup_uid"]
+    rows = [s for s in c.scenarios(uid)["scenarios"] if s["doctype"] == doctype]
+    if not all_scenarios:
+        exact = [s for s in rows if s["omm_name"] == scenario]
+        cands = exact or [s for s in rows if scenario.lower() in s["omm_name"].lower()]
+        if len(cands) != 1:
+            return (f"scenario fragment matched {len(cands)} {doctype} scenarios: "
+                    f"{sorted(s['omm_name'] for s in (cands or rows))}")
+        rows = cands
+    payload = [{"omm_name": s["omm_name"], "doctype": s["doctype"], "capability_uid": s["capability_uid"]}
+               for s in rows]
+    selected = [{"scenario": s["omm_name"], "doctype": s["doctype"], "status": s["status"],
+                 "previous_dispatch_status": s.get("dispatch_status"), "po": s.get("document_id")}
+                for s in rows]
+    if dry_run:
+        return _j({"dry_run": True, "tc_setup_uid": uid, "would_send": selected})
+    res = c.submit_scenarios(uid, payload)
+    return _j({"tc_setup_uid": uid, "sent": res.get("exported"), "requested": len(payload),
+               "documents": selected,
+               "note": "SPS dispatches asynchronously; check dispatch_status with sps_list_scenarios "
+                       "and the received X12 with sps_inbound_po."})
 
 
 @mcp.tool()
