@@ -4,3 +4,4 @@ __pycache__/
 *.har
 specs/
 .claude/
+sps_history/

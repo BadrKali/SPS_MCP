@@ -12,6 +12,7 @@ from . import auth
 
 API = "https://api.spscommerce.com/tnc-bridge"
 IDENTITY = "https://id.spsc.io/identity"
+FM = "https://api.spscommerce.com/fulfillment-monitor"
 
 
 class SpsError(Exception):
@@ -28,8 +29,12 @@ class SpsClient:
     def _request(self, method: str, url: str, params: dict | None = None,
                  json: Any = None, _retry: bool = True) -> Any:
         tok = auth.get_token()
-        r = self._http.request(method, url, params=params, json=json,
-                               headers={"authorization": f"Bearer {tok.access_token}"})
+        for attempt in range(4):
+            r = self._http.request(method, url, params=params, json=json,
+                                   headers={"authorization": f"Bearer {tok.access_token}"})
+            if r.status_code != 429:
+                break
+            time.sleep(1.5 * (attempt + 1))  # fulfillment-monitor rate-limits bursts
         if r.status_code == 401 and _retry:
             # token rejected: force refresh/silent login once and retry
             try:
@@ -138,3 +143,112 @@ class SpsClient:
 
     def error_parcels(self, setup_uid: int) -> list:
         return self._get(f"{API}/parcel/v2/{setup_uid}/errors")["error_parcels"]
+
+
+    # ---- Fulfillment Monitor (production transaction history) ---------------
+    # Stages whose payload is the X12 that crossed OUR connection, in probe order.
+    EDI_STAGES = ("CommerceEDIfromService", "CommerceEDIOut", "EDIGatewayAPI", "CommerceEDIIn",
+                  "CommerceEDItoService")
+    APP_STAGES = ("FItoService", "NetSuiteConnectorFrom", "NetSuiteConnectorTo", "FIfromService")
+
+    def fm_identity(self) -> dict:
+        return self._get(f"{FM}/v1/userIdentity", {"addCompanyOverride": "true"})
+
+    def fm_network(self) -> dict:
+        """{docTypes, ediInfo (us), partners[] {company_id, name, org_id, orgIds, companyIds, edi_identifiers}}"""
+        if not hasattr(self, "_fm_network"):
+            self._fm_network = self._get(f"{FM}/networkConfig")
+        return self._fm_network
+
+    def fm_find_partner(self, name_or_id: str | int) -> dict:
+        partners = self.fm_network()["partners"]
+        key = str(name_or_id).strip()
+        if key.isdigit():
+            hits = [p for p in partners if str(p["company_id"]) == key or key in (p.get("companyIds") or [])]
+        else:
+            hits = [p for p in partners if p["name"].lower() == key.lower()]
+            if not hits:
+                hits = [p for p in partners if key.lower() in p["name"].lower()]
+        if len(hits) != 1:
+            names = sorted(p["name"] for p in (hits or partners))
+            raise SpsError(f"partner '{name_or_id}' matched {len(hits)} partners: {names}")
+        return hits[0]
+
+    @staticmethod
+    def fm_partner_clause(p: dict) -> str:
+        orgs = p.get("orgIds") or [p["org_id"]]
+        cids = p.get("companyIds") or [str(p["company_id"])]
+        parts = [f"metadata.sender-org-id=={o}" for o in orgs] + [f"metadata.receiver-org-id=={o}" for o in orgs]
+        parts += [f"metadata.DC4-sender-id=={c}" for c in cids] + [f"metadata.DC4-receiver-id=={c}" for c in cids]
+        return "(" + ",".join(parts) + ")"
+
+    def fm_search(self, q: str, page: int = 1, page_size: int = 25,
+                  sort: str = "-metadata.date-received") -> dict:
+        """RSQL search. ';' = AND, ',' = OR. Returns {results[], total_count, page_number, page_size}."""
+        return self._post(f"{FM}/transactions/search", {
+            "pageNumber": page, "pageSize": page_size, "sortField": sort, "_q": q, "isKeywordSearch": False})
+
+    def fm_search_all(self, q: str, limit: int, page_size: int = 100) -> list[dict]:
+        out, page = [], 1
+        while len(out) < limit:
+            d = self.fm_search(q, page=page, page_size=min(page_size, limit - len(out)))
+            out.extend(d["results"])
+            if len(d["results"]) < page_size or len(out) >= d["total_count"]:
+                break
+            page += 1
+        return out[:limit]
+
+    @staticmethod
+    def fm_key(row: dict) -> str:
+        return ":".join(row["fingerprints_identifier"])
+
+    def fm_payload(self, key: str, parcel_id: str) -> Optional[str]:
+        """Text of one parcel, or None if SPS does not retain that stage (404)."""
+        try:
+            return self._get(f"{FM}/transaction/{key}/payload/{parcel_id}").get("payload")
+        except SpsError as e:
+            if "not found" in str(e):
+                return None
+            raise
+
+    def fm_html(self, key: str) -> str:
+        tok = auth.get_token()
+        r = self._http.get(f"{FM}/transaction/{key}/html", params={"excludeAckView": "true"},
+                           headers={"authorization": f"Bearer {tok.access_token}"})
+        if r.status_code >= 400:
+            raise SpsError(f"HTTP {r.status_code} on html view: {r.text[:200]}")
+        return r.text
+
+    @staticmethod
+    def parcel_id(p: dict) -> Optional[str]:
+        """Payload id of a parcel entry: newer rows carry `id` ('prod_<n>'), older rows only the
+        bare `parcel-id`, and the payload endpoint wants exactly the form the row carries."""
+        return p.get("id") or p.get("parcel-id")
+
+    def fm_edi(self, row: dict) -> tuple[Optional[str], Optional[str]]:
+        """(x12_text, parcel_id) of the EDI file for a transaction row; probes retained stages."""
+        key = self.fm_key(row)
+        parcels = row["metadata"].get("parcels") or []
+        for stage in self.EDI_STAGES:
+            cands = [p for p in parcels if p.get("service-name") == stage and self.parcel_id(p)]
+            for p in reversed(cands):  # the last parcel of a stage is the final file
+                pid = self.parcel_id(p)
+                txt = self.fm_payload(key, pid)
+                if txt and txt.lstrip().startswith(("ISA", "UNA", "UNB")):
+                    return txt, pid
+        return None, None
+
+    def fm_related(self, row: dict) -> list[dict]:
+        """Other transactions sharing this one's fingerprint (parent/child docs)."""
+        a, b = row["fingerprints_identifier"]
+        return self.fm_search(f"fingerprints!={b};fingerprints=={a},parent_fingerprints=={a}", page_size=24)["results"]
+
+    def fm_lifecycle(self, row: dict, partner_clause: str = "") -> list[dict]:
+        """Transactions with the same business key (PO / invoice number) across the relationship."""
+        k = row["metadata"].get("app-key-primary")
+        if not k:
+            return []
+        q = f"(metadata.app-key-primary=={k},metadata.app-key-secondary=={k});(metadata.system-tag!=WebCopy);(metadata.redeliveries==false)"
+        if partner_clause:
+            q = partner_clause + ";" + q
+        return self.fm_search(q, page_size=100)["results"]

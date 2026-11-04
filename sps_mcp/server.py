@@ -24,7 +24,9 @@ mcp = MCPServer(
         "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list. "
         "Inbound test documents (850/860) are sent BY SPS to the vendor: use sps_send_test_docs to "
         "(re)dispatch them. Outbound documents (855/856/810) are sent through the vendor's own EDI "
-        "connection, never through this server."
+        "connection, never through this server. Production history (every real document exchanged "
+        "with live partners) lives in the sps_history_* tools: sps_history_partners -> "
+        "sps_history_search -> sps_history_transaction / sps_history_edi / sps_history_download."
     ),
 )
 _client: Optional[SpsClient] = None
@@ -42,15 +44,16 @@ def _j(obj) -> str:
 
 
 def _guard(fn):
-    """Turn auth/API errors into readable tool output instead of tracebacks."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         try:
             return fn(*a, **k)
         except auth.NeedsLogin as e:
-            return f"NOT LOGGED IN ({e}). Call sps_login to open a browser window and sign in to SPS."
+            return f"NOT LOGGED IN ({e}). Call sps_login so the user can sign in to SPS."
         except SpsError as e:
             return f"SPS API error: {e}"
+        except Exception as e:  # keep the server alive; report the bug to the caller
+            return f"tool error: {type(e).__name__}: {e}"
     return wrapper
 
 
@@ -62,17 +65,31 @@ def sps_auth_status() -> str:
 
 
 @mcp.tool()
-def sps_login(timeout_seconds: int = 300) -> str:
+def sps_login(timeout_seconds: int = 300, switch_account: bool = False) -> str:
     """Open a Chromium window on the user's screen showing the real SPS Commerce login page.
     Tell the user to sign in there (email, password, MFA); their credentials never pass through
     Claude. Blocks until the token is captured or the timeout elapses, then stores the tokens
-    locally. Downloads Chromium on first use. Use only when sps_auth_status says not logged in."""
+    locally. Downloads Chromium on first use. Use when sps_auth_status says not logged in, or
+    with switch_account=True to log in as a different SPS user / organization (forgets the
+    current session first)."""
+    global _client
     try:
-        t = auth.login(timeout_s=timeout_seconds)
+        t = auth.login(timeout_s=timeout_seconds, switch_account=switch_account)
     except Exception as e:
         return f"login failed: {e}"
+    _client = None  # drop cached company / partner data from the previous org
     c = t.claims()
     return f"Logged in as org '{c.get('http://sps/org-name')}'. Token valid for {int(t.seconds_left)}s; refresh token stored: {bool(t.refresh_token)}."
+
+
+@mcp.tool()
+def sps_logout() -> str:
+    """Forget the stored SPS tokens and browser session. The next sps_login will ask for
+    credentials again, which is how you switch to another SPS organization."""
+    global _client
+    auth.logout()
+    _client = None
+    return "logged out: tokens and browser session removed"
 
 
 @mcp.tool()
@@ -358,6 +375,204 @@ def sps_inbound_po(partner: str, po_number: str) -> str:
             hits.append({"scenario": s["omm_name"], "doctype": s["doctype"], "parcel_uid": best["parcel_uid"],
                          "status": best.get("status"), "edi_x12": p.get("edi_x12_text") or p.get("data")})
     return _j(hits) if hits else f"no received 850/860 with PO {po_number}"
+
+
+# =============================================================================
+# Fulfillment Monitor: production transaction history ("historical files")
+# =============================================================================
+_FM_BASE_FILTER = "(metadata.system-tag!=WebCopy);(metadata.redeliveries==false)"
+
+
+def _fm_row(c: SpsClient, x: dict) -> dict:
+    md = x["metadata"]
+    err_steps = sorted({st for st in (md.get("statuses") or [])
+                        if any(m in st for m in ("WithErrors", "Errored", "Fail", "Reject")) and "NoErrors" not in st})
+    return {
+        "key": c.fm_key(x),
+        "doctype": md.get("doc-type"), "status": md.get("status"),
+        "sender": md.get("sender-name"), "receiver": md.get("receiver-name"),
+        "received": md.get("date-received"), "sent": md.get("date-sent"),
+        "business_key": md.get("app-key-primary"), "business_key_name": md.get("app-key-primary-name"),
+        "po": (md.get("app-keys") or {}).get("PurchaseOrderNumber"),
+        "invoice": (md.get("app-keys") or {}).get("InvoiceNumber"),
+        "ship_to": (md.get("app-keys") or {}).get("ShipToLocationNumber") or (md.get("app-keys") or {}).get("ShipToLocation"),
+        "source_filename": md.get("source-filename"), "destination_filename": md.get("destination-filename"),
+        "ack_status": md.get("ack-to-status"),
+        "system_tag": md.get("system-tag"),  # 'DoNotRoute' = SPS kept it but sent nothing; 'WebCopy' = web-form copy
+        "error_steps": err_steps or None,
+    }
+
+
+def _fm_query(c: SpsClient, partner: str, doctype: str, status: str, business_key: str,
+              date_from: str, date_to: str, include_web_copies: bool) -> tuple[str, Optional[dict]]:
+    parts, p = [], None
+    if partner:
+        p = c.fm_find_partner(partner)
+        parts.append(c.fm_partner_clause(p))
+    if doctype:
+        parts.append("(" + ",".join(f"metadata.doc-type=={d.strip()}" for d in doctype.split(",")) + ")")
+    if status:
+        parts.append(f"(metadata.status=={status.strip().title()})")
+    if business_key:
+        parts.append(f"(metadata.app-key-primary=={business_key},metadata.app-key-secondary=={business_key})")
+    if date_from:
+        parts.append(f"(metadata.date-received=ge={date_from if 'T' in date_from else date_from + 'T00:00:00Z'})")
+    if date_to:
+        parts.append(f"(metadata.date-received=le={date_to if 'T' in date_to else date_to + 'T23:59:59Z'})")
+    if not include_web_copies:
+        parts.append(_FM_BASE_FILTER)
+    return ";".join(parts) or "(metadata.redeliveries==false)", p
+
+
+@mcp.tool()
+@_guard
+def sps_history_partners() -> str:
+    """Production trading-partner directory from SPS Fulfillment Monitor (live partners, not test
+    setups): name, SPS company id, ISA ids. Also returns our own EDI identifiers and the doc types
+    we exchange. Use the name (or company id) as `partner` in the other sps_history_* tools."""
+    c = client()
+    n = c.fm_network()
+    us = n.get("ediInfo") or {}
+    ids = lambda p: sorted({f"{i['interchange_qualifier']}:{i['interchange_id']}" for i in (p.get("edi_identifiers") or [])})
+    return _j({
+        "us": {"name": us.get("name"), "company_id": us.get("company_id"), "isa_ids": ids(us)},
+        "doctypes": n.get("docTypes"),
+        "partners": [{"name": p["name"], "company_id": p["company_id"], "isa_ids": ids(p)}
+                     for p in sorted(n["partners"], key=lambda p: p["name"].lower())],
+    })
+
+
+@mcp.tool()
+@_guard
+def sps_history_search(partner: str = "", doctype: str = "", status: str = "", business_key: str = "",
+                       date_from: str = "", date_to: str = "", page: int = 1, page_size: int = 25,
+                       include_web_copies: bool = False) -> str:
+    """Search the production transaction history (every real document SPS carried for us).
+    Filters, all optional: partner (name fragment or company id from sps_history_partners),
+    doctype ('850' or '850,860'), status ('Complete' | 'Error'), business_key (PO or invoice number),
+    date_from / date_to (YYYY-MM-DD, on SPS received date). Newest first, paged.
+    Each row has a `key` for sps_history_transaction / sps_history_edi."""
+    c = client()
+    q, p = _fm_query(c, partner, doctype, status, business_key, date_from, date_to, include_web_copies)
+    d = c.fm_search(q, page=page, page_size=min(page_size, 100))
+    return _j({"total": d["total_count"], "page": d["page_number"], "page_size": d["page_size"],
+               "partner": p["name"] if p else None, "query": q,
+               "rows": [_fm_row(c, x) for x in d["results"]]})
+
+
+@mcp.tool()
+@_guard
+def sps_history_transaction(key: str, include_related: bool = True) -> str:
+    """Full detail of one historical transaction: metadata, routing (from/to service, ISA ids,
+    filenames, 997 status), the processing stages (parcels) and, optionally, the related documents
+    (same fingerprint) and the lifecycle (same PO / invoice number across the relationship).
+    `key` comes from sps_history_search."""
+    c = client()
+    a, b = key.split(":", 1)
+    d = c.fm_search(f"fingerprints_identifier=={a};fingerprints_identifier=={b}", page_size=5)
+    if not d["results"]:
+        return f"no transaction with key {key}"
+    x = d["results"][0]
+    md = x["metadata"]
+    out = _fm_row(c, x)
+    out.update({
+        "datatype": md.get("datatype"), "from_service": md.get("from-service"), "to_service": md.get("to-service"),
+        "source_isa": f"{md.get('source-sender-isa-id')} -> {md.get('source-receiver-isa-id')}",
+        "destination_isa": f"{md.get('destination-sender-isa-id')} -> {md.get('destination-receiver-isa-id')}",
+        "as2_message_id": md.get("source-as2-message-id"),
+        "ack_parcel_id": md.get("ack-from-parcel-id"),
+        "error_parcel_ids": md.get("error-parcel-ids"),
+        "app_keys": md.get("app-keys"),
+        "statuses": md.get("statuses"),
+        "stages": [{"parcel_id": c.parcel_id(p), "service": p.get("service-name"), "data_key": p.get("service-data-key")}
+                   for p in (md.get("parcels") or [])],
+    })
+    if include_related:
+        out["related"] = [_fm_row(c, r) for r in c.fm_related(x)]
+        out["lifecycle"] = [_fm_row(c, r) for r in c.fm_lifecycle(x)]
+    return _j(out)
+
+
+@mcp.tool()
+@_guard
+def sps_history_edi(key: str, save_to: str = "", which: str = "edi") -> str:
+    """The actual file of a historical transaction. which='edi' (default) returns the raw X12 that
+    crossed our connection (SPS keeps only a few stages; the tool probes them). which='ack' returns
+    the 997. which='app' returns the ERP-side payload when SPS integrates the ERP (e.g. NetSuite XML).
+    which='html' returns SPS's human-readable rendering. which='<parcel_id>' returns that stage.
+    save_to: optional file path to write the content to (returned content is then truncated)."""
+    c = client()
+    a, b = key.split(":", 1)
+    d = c.fm_search(f"fingerprints_identifier=={a};fingerprints_identifier=={b}", page_size=5)
+    if not d["results"]:
+        return f"no transaction with key {key}"
+    x = d["results"][0]
+    md = x["metadata"]
+    parcel = None
+    if which == "edi":
+        text, parcel = c.fm_edi(x)
+    elif which == "ack":
+        parcel = md.get("ack-from-parcel-id")
+        text = c.fm_payload(key, parcel) if parcel else None
+    elif which == "app":
+        text = None
+        for stage in c.APP_STAGES:
+            for p in reversed([p for p in (md.get("parcels") or []) if p.get("service-name") == stage and c.parcel_id(p)]):
+                text = c.fm_payload(key, c.parcel_id(p))
+                if text:
+                    parcel = c.parcel_id(p)
+                    break
+            if text:
+                break
+    elif which == "html":
+        text = c.fm_html(key)
+    else:
+        parcel = which
+        text = c.fm_payload(key, which)
+    if not text:
+        hint = " (system-tag DoNotRoute: SPS stored this document but did not send it anywhere)" if md.get("system-tag") == "DoNotRoute" else ""
+        return f"SPS does not retain a '{which}' payload for {key} (doctype {md.get('doc-type')}, status {md.get('status')}){hint}"
+    if save_to:
+        path = Path(save_to).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return _j({"saved": str(path), "bytes": len(text), "parcel_id": parcel, "preview": text[:400]})
+    return _j({"parcel_id": parcel, "doctype": md.get("doc-type"), "content": text})
+
+
+def _safe(s: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(s or ""))[:60]
+
+
+@mcp.tool()
+@_guard
+def sps_history_download(partner: str = "", doctype: str = "", status: str = "", business_key: str = "",
+                         date_from: str = "", date_to: str = "", limit: int = 100,
+                         out_dir: str = "sps_history") -> str:
+    """Bulk-download historical EDI files to disk. Same filters as sps_history_search; fetches up
+    to `limit` newest transactions and writes each raw X12 as
+    <out_dir>/<partner>/<received date>_<doctype>_<business key>_<parcel>.edi plus manifest.json.
+    Rows whose EDI SPS no longer retains are listed under `skipped`. Expect ~1 s per file."""
+    c = client()
+    q, p = _fm_query(c, partner, doctype, status, business_key, date_from, date_to, False)
+    rows = c.fm_search_all(q, limit=max(1, min(limit, 1000)))
+    folder = Path(out_dir).expanduser() / _safe(p["name"] if p else "all-partners")
+    folder.mkdir(parents=True, exist_ok=True)
+    written, skipped = [], []
+    for x in rows:
+        md = x["metadata"]
+        text, parcel = c.fm_edi(x)
+        row = _fm_row(c, x)
+        if not text:
+            skipped.append(row)
+            continue
+        name = f"{(md.get('date-received') or '')[:10]}_{md.get('doc-type')}_{_safe(md.get('app-key-primary') or 'nokey')}_{parcel}.edi"
+        (folder / name).write_text(text)
+        row["file"] = str(folder / name)
+        written.append(row)
+    (folder / "manifest.json").write_text(json.dumps({"query": q, "files": written, "skipped": skipped}, indent=1, default=str))
+    return _j({"folder": str(folder), "matched": len(rows), "written": len(written), "skipped": len(skipped),
+               "files": [w["file"] for w in written][:50], "skipped_rows": skipped[:20]})
 
 
 def main() -> None:

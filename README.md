@@ -58,7 +58,8 @@ localhost redirects are rejected). So the server logs in through a real browser 
 | Tool | What it returns |
 |---|---|
 | `sps_auth_status` | Token validity, org, seconds left |
-| `sps_login` | Opens the browser login and stores tokens |
+| `sps_login` | Opens the browser login and stores tokens (`switch_account=True` to log in as another SPS org) |
+| `sps_logout` | Forgets tokens and browser session |
 | `sps_whoami` | User / org / company_uid / T&C permissions |
 | `sps_list_partners` | All retailer testing setups with status, progress, deadline |
 | `sps_get_setup` | One setup: counts, dates, the 9 workflow steps, alerts |
@@ -71,6 +72,11 @@ localhost redirects are rejected). So the server logs in through a real browser 
 | `sps_failures` | Digest of latest attempt + errors for every non-passing document |
 | `sps_inbound_po` | Raw X12 of the 850/860 SPS sent us, by PO number |
 | `sps_send_test_docs` | Ask SPS to send / re-send inbound test 850s or 860s to our EDI connection (the portal's "Send test data") |
+| `sps_history_partners` | Production trading-partner directory (live partners, ISA ids) from Fulfillment Monitor |
+| `sps_history_search` | Search every real document SPS carried: by partner, doctype, status, PO/invoice number, date range |
+| `sps_history_transaction` | Full detail of one historical transaction: routing, 997 status, stages, related docs, PO lifecycle |
+| `sps_history_edi` | The raw X12 (or 997, ERP payload, HTML rendering) of a historical transaction, optionally saved to a file |
+| `sps_history_download` | Bulk-download historical EDI files for a partner / doctype / date range into a folder with a manifest |
 
 `partner` accepts a name fragment (`target`) or a numeric `tc_setup_uid`.
 

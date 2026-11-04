@@ -176,8 +176,22 @@ def _browser_login(headless: bool, timeout_s: int) -> Tokens:
     return _from_token_response(captured, previous=load())
 
 
-def login(timeout_s: int = 300) -> Tokens:
-    """Interactive login in a visible browser window."""
+def logout() -> None:
+    """Forget the stored tokens and the browser session so the next login asks for credentials
+    again (needed to switch to another SPS user / organization)."""
+    import shutil
+    try:
+        TOKEN_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+
+
+def login(timeout_s: int = 300, switch_account: bool = False) -> Tokens:
+    """Interactive login in a visible browser window. switch_account=True first forgets the
+    current session so the login page asks for credentials instead of silently re-using it."""
+    if switch_account:
+        logout()
     return _browser_login(headless=False, timeout_s=timeout_s)
 
 
