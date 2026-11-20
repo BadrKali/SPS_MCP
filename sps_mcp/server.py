@@ -19,7 +19,11 @@ mcp = MCPServer(
     "sps",
     instructions=(
         "Tools for SPS Commerce Testing & Certification (vendor side). Start with sps_auth_status; "
-        "if not logged in call sps_login (opens a browser window for the user). Partners are 'setups'; "
+        "if not logged in call sps_login (opens a browser window for the user). Several SPS accounts "
+        "(organizations) can be saved at once and each session works on its own active account: "
+        "sps_accounts lists them, sps_use_account switches this session without a new login, and "
+        "sps_login(add_account=True) adds another one. Before any write, make sure the active "
+        "account is the organization the user means. Partners are 'setups'; "
         "identify them by name fragment (e.g. 'target') or numeric tc_setup_uid. "
         "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list. "
         "Inbound test documents (850/860) are sent BY SPS to the vendor: use sps_send_test_docs to "
@@ -49,6 +53,8 @@ def _guard(fn):
     def wrapper(*a, **k):
         try:
             return fn(*a, **k)
+        except auth.AccountError as e:
+            return f"ACCOUNT NOT SELECTED: {e}"
         except auth.NeedsLogin as e:
             return f"NOT LOGGED IN ({e}). Call sps_login so the user can sign in to SPS."
         except SpsError as e:
@@ -61,36 +67,73 @@ def _guard(fn):
 # ---------------------------------------------------------------- auth tools
 @mcp.tool()
 def sps_auth_status() -> str:
-    """Show whether we hold a valid SPS token, for which org, and how long it is valid."""
-    return _j(auth.status())
+    """This session's active SPS account (org, token validity, seconds left) plus every saved
+    account. Each Claude session has its own active account."""
+    try:
+        return _j(auth.status())
+    except Exception as e:
+        return f"tool error: {type(e).__name__}: {e}"
 
 
 @mcp.tool()
-def sps_login(timeout_seconds: int = 300, switch_account: bool = False) -> str:
+def sps_accounts() -> str:
+    """List the saved SPS accounts (one per organization) and which one this session is using.
+    Switch with sps_use_account; add another with sps_login(add_account=True)."""
+    try:
+        auth.active(required=False)
+    except auth.AccountError:
+        pass
+    return _j(auth.list_accounts())
+
+
+@mcp.tool()
+def sps_use_account(account: str) -> str:
+    """Make a saved SPS account the active one for THIS session only (other sessions keep theirs);
+    no login needed. `account` is a name from sps_accounts or a unique fragment of the org name.
+    The choice is also remembered as the default for sessions started in this working directory."""
+    global _client
+    try:
+        slug = auth.use_account(account)
+    except auth.AccountError as e:
+        return f"ACCOUNT NOT SELECTED: {e}"
+    _client = None  # drop cached company / partner data from the previous org
+    return _j({"active_account": slug, "status": auth.status()})
+
+
+@mcp.tool()
+def sps_login(timeout_seconds: int = 300, add_account: bool = False, account: str = "") -> str:
     """Open a Chromium window on the user's screen showing the real SPS Commerce login page.
     Tell the user to sign in there (email, password, MFA); their credentials never pass through
     Claude. Blocks until the token is captured or the timeout elapses, then stores the tokens
-    locally. Downloads Chromium on first use. Use when sps_auth_status says not logged in, or
-    with switch_account=True to log in as a different SPS user / organization (forgets the
-    current session first)."""
+    locally and makes that account active for this session. Downloads Chromium on first use.
+    Default: re-authenticate this session's active account (use when a tool says NOT LOGGED IN).
+    add_account=True: sign in to another SPS user / organization in a fresh browser profile; it is
+    saved alongside the existing accounts, which stay logged in. account=<saved name>:
+    re-authenticate that saved account instead of the active one. To merely switch between
+    already-saved accounts use sps_use_account, which needs no browser."""
     global _client
     try:
-        t = auth.login(timeout_s=timeout_seconds, switch_account=switch_account)
+        t = auth.login(timeout_s=timeout_seconds, add_account=add_account, account=account)
     except Exception as e:
         return f"login failed: {e}"
     _client = None  # drop cached company / partner data from the previous org
     c = t.claims()
-    return f"Logged in as org '{c.get('http://sps/org-name')}'. Token valid for {int(t.seconds_left)}s; refresh token stored: {bool(t.refresh_token)}."
+    return (f"Logged in as org '{c.get('http://sps/org-name')}' (account '{auth.active()}', now active in this "
+            f"session). Token valid for {int(t.seconds_left)}s; refresh token stored: {bool(t.refresh_token)}. "
+            f"Saved accounts: {[a['account'] for a in auth.list_accounts()]}.")
 
 
 @mcp.tool()
-def sps_logout() -> str:
-    """Forget the stored SPS tokens and browser session. The next sps_login will ask for
-    credentials again, which is how you switch to another SPS organization."""
+def sps_logout(account: str = "") -> str:
+    """Forget one saved SPS account: its tokens and browser session. Default is this session's
+    active account; pass `account` to remove another. Other saved accounts are untouched."""
     global _client
-    auth.logout()
+    try:
+        slug = auth.logout(account)
+    except (auth.AccountError, auth.NeedsLogin) as e:
+        return f"nothing removed: {e}"
     _client = None
-    return "logged out: tokens and browser session removed"
+    return f"logged out of '{slug}': tokens and browser session removed. Remaining: {[a['account'] for a in auth.list_accounts()]}"
 
 
 @mcp.tool()
@@ -100,6 +143,7 @@ def sps_whoami() -> str:
     me = client().me()
     ent = me.get("acting_entity", {})
     return _j({
+        "account": auth.active(),
         "audit": me.get("audit_string"),
         "org": ent.get("organization"),
         "company_uid": client().company_uid(),
@@ -310,9 +354,9 @@ def sps_send_test_docs(partner: str, scenario: str = "", doctype: str = "850",
                  "previous_dispatch_status": s.get("dispatch_status"), "po": s.get("document_id")}
                 for s in rows]
     if dry_run:
-        return _j({"dry_run": True, "tc_setup_uid": uid, "would_send": selected})
+        return _j({"dry_run": True, "account": auth.active(), "tc_setup_uid": uid, "would_send": selected})
     res = c.submit_scenarios(uid, payload)
-    return _j({"tc_setup_uid": uid, "sent": res.get("exported"), "requested": len(payload),
+    return _j({"account": auth.active(), "tc_setup_uid": uid, "sent": res.get("exported"), "requested": len(payload),
                "documents": selected,
                "note": "SPS dispatches asynchronously; check dispatch_status with sps_list_scenarios "
                        "and the received X12 with sps_inbound_po."})
@@ -350,7 +394,7 @@ def sps_upload_label(partner: str, file_path: str, scenario: str = "", dry_run: 
         return f"file is empty: {path}"
     if len(content) > LABEL_MAX_BYTES:
         return f"file is {len(content)} bytes; refusing to upload more than {LABEL_MAX_BYTES} bytes as a label"
-    info = {"tc_setup_uid": uid, "retailer": row.get("company_name"), "scenario": row["omm_name"],
+    info = {"account": auth.active(), "tc_setup_uid": uid, "retailer": row.get("company_name"), "scenario": row["omm_name"],
             "scenario_status": row["status"], "previous_attempts": row.get("result_count"),
             "file": str(path), "file_name": path.name, "bytes": len(content)}
     if dry_run:

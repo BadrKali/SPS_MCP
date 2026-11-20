@@ -47,19 +47,37 @@ localhost redirects are rejected). So the server logs in through a real browser 
 
 1. `sps_login` tool (or `.venv/bin/python -m sps_mcp login`) opens Chromium on commerce.spscommerce.com.
 2. You sign in. The server captures the `POST /oauth/token` response (access + refresh token).
-3. Tokens are stored in `~/.config/sps-mcp/tokens.json` (mode 600). The browser profile is kept in
-   `~/.config/sps-mcp/browser-profile` so the Auth0 SSO session persists.
+3. Tokens are stored per account in `~/.config/sps-mcp/accounts/<org>/tokens.json` (mode 600). Each
+   account has its own browser profile next to it (`browser-profile/`) so its Auth0 SSO session persists.
 4. Every call then uses the cached token. Near expiry (1h) it refreshes with the refresh token;
    if that fails it retries a headless silent login via the saved profile; if that fails too the tool
    returns `NOT LOGGED IN` and asks for `sps_login`.
+
+## Multiple accounts
+
+Several SPS accounts (one per organization) can stay logged in side by side, and every Claude
+session works on its own active account, so two sessions can use two organizations at once.
+
+- "Log me in to another SPS account" runs `sps_login(add_account=True)`: a fresh browser profile
+  asks for credentials, and the account is saved next to the existing ones.
+- "Use the <org> SPS account" runs `sps_use_account`: instant, no browser, this session only.
+- A new session picks its account from, in order: the `SPS_ACCOUNT` environment variable, the account
+  last used from the same working directory, or the only saved account. With several accounts and
+  none of those it asks which one to use; it never guesses.
+- `sps_logout` removes one account and leaves the others logged in.
+
+An older single-account install (`tokens.json` at the top of the config directory) is moved into
+`accounts/` automatically on first use.
 
 ## Tools
 
 | Tool | What it returns |
 |---|---|
-| `sps_auth_status` | Token validity, org, seconds left |
-| `sps_login` | Opens the browser login and stores tokens (`switch_account=True` to log in as another SPS org) |
-| `sps_logout` | Forgets tokens and browser session |
+| `sps_auth_status` | This session's active account (org, token validity, seconds left) plus all saved accounts |
+| `sps_accounts` | Saved accounts and which one this session uses |
+| `sps_use_account` | Switch this session to another saved account, no login needed |
+| `sps_login` | Opens the browser login and stores tokens (`add_account=True` to add another SPS org, `account=` to re-authenticate a saved one) |
+| `sps_logout` | Forgets one account's tokens and browser session (default: the active one) |
 | `sps_whoami` | User / org / company_uid / T&C permissions |
 | `sps_list_partners` | All retailer testing setups with status, progress, deadline |
 | `sps_get_setup` | One setup: counts, dates, the 9 workflow steps, alerts |
@@ -92,5 +110,6 @@ actions in a HAR to add them.
 - **Login window never appears** on Linux/WSL: Chromium libraries missing (see Setup) or no display.
 - **Token keeps expiring**: SPS access tokens last 1 hour; refresh is automatic when a refresh token was
   captured (`sps_auth_status` shows `has_refresh_token`). If false, run `sps_login` again.
-- **Wrong company**: tokens are per SPS user/org. Delete `~/.config/sps-mcp/tokens.json` and log in again.
+- **Wrong company**: tokens are per SPS user/org. Check `sps_accounts`, then `sps_use_account` to switch or `sps_login(add_account=True)` to add the right one.
+- **`ACCOUNT NOT SELECTED`**: several accounts are saved and this session has not picked one; use `sps_use_account`.
 - **Update**: `git pull` in the clone; the editable install picks up changes on the next Claude Code start.
