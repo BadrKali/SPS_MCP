@@ -133,7 +133,23 @@ class SpsClient:
         return self._post(f"{API}/setup/v4/{setup_uid}/scenarios/submit", {"scenarios": scenarios})
 
     def results(self, setup_uid: int, omm_name: str, doctype: str) -> list[dict]:
-        return self._get(f"{API}/setup/v3/{setup_uid}/{quote(omm_name)}/document/{doctype}/results")["document_results"]
+        return self._get(f"{API}/setup/v3/{setup_uid}/{quote(omm_name)}/document/{quote(doctype)}/results")["document_results"]
+
+    def upload_shipping_label(self, setup_uid: int, scenario_row: dict, file_name: str, content: bytes) -> dict:
+        """Upload a label file for a 'Shipping Label' scenario row (from scenarios()). The file
+        travels base64-encoded inside the JSON body. SPS opens a support case for a consultant
+        to review it and returns {"case_id": "<salesforce case id>"}."""
+        vendor_uid = scenario_row.get("vendor_uid") or self.company_uid()
+        return self._post(f"{API}/v2/companies/{vendor_uid}/setups/{setup_uid}/shipping-labels", {
+            "file_name": file_name,
+            "file_content": base64.b64encode(content).decode("ascii"),
+            "omm_name": scenario_row["omm_name"],
+            "tc_document_config_uid": scenario_row["tc_document_config_uid"],
+            "datatype_uid": scenario_row["datatype_uid"],
+            "service_uid": scenario_row["service_uid"],
+            "company_uid": scenario_row["company_uid"],
+            "vendor_uid": vendor_uid,
+        })
 
     def parcel(self, parcel_uid: int) -> dict:
         d = self._get(f"{API}/parcel/{parcel_uid}")["parcel_details"]

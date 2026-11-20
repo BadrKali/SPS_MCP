@@ -72,6 +72,7 @@ localhost redirects are rejected). So the server logs in through a real browser 
 | `sps_failures` | Digest of latest attempt + errors for every non-passing document |
 | `sps_inbound_po` | Raw X12 of the 850/860 SPS sent us, by PO number |
 | `sps_send_test_docs` | Ask SPS to send / re-send inbound test 850s or 860s to our EDI connection (the portal's "Send test data") |
+| `sps_upload_label` | Upload a shipping-label file (PDF) to a "Shipping Label" scenario document; opens an SPS consultant review case and returns its `case_id` (`dry_run=True` to preview) |
 | `sps_history_partners` | Production trading-partner directory (live partners, ISA ids) from Fulfillment Monitor |
 | `sps_history_search` | Search every real document SPS carried: by partner, doctype, status, PO/invoice number, date range |
 | `sps_history_transaction` | Full detail of one historical transaction: routing, 997 status, stages, related docs, PO lifecycle |
@@ -80,8 +81,10 @@ localhost redirects are rejected). So the server logs in through a real browser 
 
 `partner` accepts a name fragment (`target`) or a numeric `tc_setup_uid`.
 
-All endpoints are read-only; no write endpoint has been captured yet (acknowledging specs,
-saving setup details, editing item data). Record those UI actions in a HAR to add them.
+Two tools write to SPS: `sps_send_test_docs` (dispatch inbound test documents) and
+`sps_upload_label` (shipping-label upload). Everything else is read-only; no endpoint has been
+captured yet for acknowledging specs, saving setup details or editing item data. Record those UI
+actions in a HAR to add them.
 
 ## Troubleshooting
 

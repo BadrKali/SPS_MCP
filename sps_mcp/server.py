@@ -24,7 +24,8 @@ mcp = MCPServer(
         "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list. "
         "Inbound test documents (850/860) are sent BY SPS to the vendor: use sps_send_test_docs to "
         "(re)dispatch them. Outbound documents (855/856/810) are sent through the vendor's own EDI "
-        "connection, never through this server. Production history (every real document exchanged "
+        "connection, never through this server. Shipping-label files are the exception: upload them "
+        "with sps_upload_label (opens a case for SPS consultant review). Production history (every real document exchanged "
         "with live partners) lives in the sps_history_* tools: sps_history_partners -> "
         "sps_history_search -> sps_history_transaction / sps_history_edi / sps_history_download."
     ),
@@ -315,6 +316,55 @@ def sps_send_test_docs(partner: str, scenario: str = "", doctype: str = "850",
                "documents": selected,
                "note": "SPS dispatches asynchronously; check dispatch_status with sps_list_scenarios "
                        "and the received X12 with sps_inbound_po."})
+
+
+LABEL_DOCTYPE = "Shipping Label"
+LABEL_MAX_BYTES = 10 * 1024 * 1024
+
+
+@mcp.tool()
+@_guard
+def sps_upload_label(partner: str, file_path: str, scenario: str = "", dry_run: bool = False) -> str:
+    """Upload a shipping-label file (normally a PDF of the GS1-128 / UCC-128 label) to a
+    'Shipping Label' scenario document, like the portal's label upload. `scenario` is a unique
+    omm_name fragment; it may be omitted when the setup has a single Shipping Label scenario.
+    Each upload opens a support case for an SPS consultant to review the label, so it is not
+    validated instantly: the attempt shows as IN PROCESS in sps_scenario_results
+    (doctype='Shipping Label'). dry_run=True shows what would be uploaded without sending."""
+    c = client()
+    uid = c.find_setup(partner)["tc_setup_uid"]
+    rows = [s for s in c.scenarios(uid)["scenarios"] if s["doctype"] == LABEL_DOCTYPE]
+    if not rows:
+        return f"setup {uid} has no '{LABEL_DOCTYPE}' scenario documents"
+    exact = [s for s in rows if s["omm_name"] == scenario]
+    cands = exact or [s for s in rows if scenario.lower() in s["omm_name"].lower()]
+    if len(cands) != 1:
+        return (f"scenario fragment matched {len(cands)} {LABEL_DOCTYPE} scenarios: "
+                f"{sorted(s['omm_name'] for s in (cands or rows))}")
+    row = cands[0]
+    path = Path(file_path).expanduser()
+    if not path.is_file():
+        return f"file not found: {path}"
+    content = path.read_bytes()
+    if not content:
+        return f"file is empty: {path}"
+    if len(content) > LABEL_MAX_BYTES:
+        return f"file is {len(content)} bytes; refusing to upload more than {LABEL_MAX_BYTES} bytes as a label"
+    info = {"tc_setup_uid": uid, "retailer": row.get("company_name"), "scenario": row["omm_name"],
+            "scenario_status": row["status"], "previous_attempts": row.get("result_count"),
+            "file": str(path), "file_name": path.name, "bytes": len(content)}
+    if dry_run:
+        return _j({"dry_run": True, "would_upload": info})
+    res = c.upload_shipping_label(uid, row, path.name, content)
+    latest = None
+    try:
+        attempts = c.results(uid, row["omm_name"], LABEL_DOCTYPE)
+        latest = {k: attempts[0].get(k) for k in ("parcel_uid", "status", "created_date", "errors")} if attempts else None
+    except SpsError as e:
+        latest = f"uploaded, but reading the results back failed: {e}"
+    return _j({"uploaded": info, "case_id": res.get("case_id"), "latest_attempt": latest,
+               "note": "An SPS consultant reviews the label under this case; check progress with "
+                       "sps_scenario_results (doctype='Shipping Label')."})
 
 
 @mcp.tool()
