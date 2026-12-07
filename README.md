@@ -53,6 +53,28 @@ localhost redirects are rejected). So the server logs in through a real browser 
    if that fails it retries a headless silent login via the saved profile; if that fails too the tool
    returns `NOT LOGGED IN` and asks for `sps_login`.
 
+## Background login (no window)
+
+Put the SPS login in `~/.config/sps-mcp/.env` and the server signs in by itself, in a headless
+browser, whenever a new token is needed: first login, expired session, switching organization.
+
+```
+SPS_EMAIL=you@example.com
+SPS_PASSWORD=your-password
+# only if the account uses an authenticator app: its base32 setup key
+SPS_TOTP_SECRET=
+```
+
+Run `chmod 600 ~/.config/sps-mcp/.env`. The same variables can instead be set in the `env` block of
+the MCP server entry. `sps_auth_status` shows `background_login: true` when they are picked up.
+
+- The password is stored in plain text on this machine; anyone who can read the file can sign in.
+- A second factor sent by email, SMS or push cannot be answered in the background. The login then
+  falls back to the window and says why.
+- A rejected password is not retried, so a wrong value cannot lock the account.
+- The environment login is only used for that user's own accounts. An account saved for another
+  SPS user still signs in through the window.
+
 ## Multiple accounts
 
 Several SPS accounts (one per organization) can stay logged in side by side, and every Claude
@@ -66,6 +88,18 @@ session works on its own active account, so two sessions can use two organizatio
   none of those it asks which one to use; it never guesses.
 - `sps_logout` removes one account and leaves the others logged in.
 
+### One user, several organizations
+
+An SPS user is often linked to several organizations, and the login lands in only one of them.
+After `sps_login` the result lists the user's organizations, and Claude asks which one to work in.
+
+- "Which SPS orgs do I have?" runs `sps_orgs`.
+- "Switch to the <org> org" runs `sps_use_org`: it requests a token for that organization using the
+  browser session that is already signed in, so there is no second login. The organization is saved
+  as its own account, and later switches are instant.
+- If the browser session has expired, `sps_use_org(show_window=True)` opens the login window for
+  that organization.
+
 An older single-account install (`tokens.json` at the top of the config directory) is moved into
 `accounts/` automatically on first use.
 
@@ -76,6 +110,8 @@ An older single-account install (`tokens.json` at the top of the config director
 | `sps_auth_status` | This session's active account (org, token validity, seconds left) plus all saved accounts |
 | `sps_accounts` | Saved accounts and which one this session uses |
 | `sps_use_account` | Switch this session to another saved account, no login needed |
+| `sps_orgs` | Organizations the signed-in user belongs to, and which one this session is in |
+| `sps_use_org` | Switch this session to another organization of the same user, no second login |
 | `sps_login` | Opens the browser login and stores tokens (`add_account=True` to add another SPS org, `account=` to re-authenticate a saved one) |
 | `sps_logout` | Forgets one account's tokens and browser session (default: the active one) |
 | `sps_whoami` | User / org / company_uid / T&C permissions |
@@ -107,9 +143,10 @@ actions in a HAR to add them.
 ## Troubleshooting
 
 - **`NOT LOGGED IN`** from any tool: run `sps_login` (or `.venv/bin/python -m sps_mcp login`).
+- **`background login failed`**: the message names the step that stopped it (rejected email or password, a second factor). Fix `~/.config/sps-mcp/.env`, or sign in through the window.
 - **Login window never appears** on Linux/WSL: Chromium libraries missing (see Setup) or no display.
 - **Token keeps expiring**: SPS access tokens last 1 hour; refresh is automatic when a refresh token was
   captured (`sps_auth_status` shows `has_refresh_token`). If false, run `sps_login` again.
-- **Wrong company**: tokens are per SPS user/org. Check `sps_accounts`, then `sps_use_account` to switch or `sps_login(add_account=True)` to add the right one.
+- **Wrong company**: tokens are per SPS user/org. If the same user belongs to the right organization, `sps_orgs` then `sps_use_org`. Otherwise check `sps_accounts`, then `sps_use_account` to switch or `sps_login(add_account=True)` to add the right one.
 - **`ACCOUNT NOT SELECTED`**: several accounts are saved and this session has not picked one; use `sps_use_account`.
 - **Update**: `git pull` in the clone; the editable install picks up changes on the next Claude Code start.

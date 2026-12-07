@@ -19,10 +19,16 @@ mcp = MCPServer(
     "sps",
     instructions=(
         "Tools for SPS Commerce Testing & Certification (vendor side). Start with sps_auth_status; "
-        "if not logged in call sps_login (opens a browser window for the user). Several SPS accounts "
+        "if not logged in call sps_login (opens a browser window for the user; when sps_auth_status "
+        "shows background_login=true the login runs headlessly from SPS_EMAIL / SPS_PASSWORD and no "
+        "window opens). Never ask the user to type their SPS password in the chat. Several SPS accounts "
         "(organizations) can be saved at once and each session works on its own active account: "
         "sps_accounts lists them, sps_use_account switches this session without a new login, and "
-        "sps_login(add_account=True) adds another one. Before any write, make sure the active "
+        "sps_login(add_account=True) adds another one. One SPS user is often linked to several "
+        "organizations and the login lands in only one of them: sps_orgs lists the user's "
+        "organizations and sps_use_org switches to another without signing in again. When "
+        "sps_login reports several organizations, ask the user which one they want before doing "
+        "anything else. Before any write, make sure the active "
         "account is the organization the user means. Partners are 'setups'; "
         "identify them by name fragment (e.g. 'target') or numeric tc_setup_uid. "
         "Scenario failures live in sps_scenario_results / sps_parcel, not on the scenario list. "
@@ -100,6 +106,57 @@ def sps_use_account(account: str) -> str:
     return _j({"active_account": slug, "status": auth.status()})
 
 
+def _orgs_note() -> str:
+    """Sentence about the user's other organizations, empty when there is only one."""
+    try:
+        orgs = auth.list_orgs()
+    except Exception as e:
+        return f" (Could not list this user's organizations: {e})"
+    if len(orgs) < 2:
+        return ""
+    names = [o["org_name"] + (" (current)" if o["current"] else "") for o in orgs]
+    return (f" This user belongs to {len(orgs)} organizations: {names}. Ask the user which one to work "
+            "in and switch with sps_use_org if it is not the current one.")
+
+
+@mcp.tool()
+def sps_orgs() -> str:
+    """Organizations the signed-in SPS user belongs to: name, id, which one this session is in
+    (`current`) and whether it is already saved as an account. Switch with sps_use_org."""
+    try:
+        return _j(auth.list_orgs())
+    except auth.AccountError as e:
+        return f"ACCOUNT NOT SELECTED: {e}"
+    except auth.NeedsLogin as e:
+        return f"NOT LOGGED IN: {e}. Call sps_login first."
+    except Exception as e:
+        return f"tool error: {type(e).__name__}: {e}"
+
+
+@mcp.tool()
+def sps_use_org(org: str, show_window: bool = False, timeout_seconds: int = 60) -> str:
+    """Switch THIS session to another organization of the signed-in SPS user, without signing in
+    again. `org` is a name from sps_orgs, a unique fragment of it, or the org id. The organization
+    is saved as its own account, so later switches are instant (sps_use_account works too).
+    Normally no window appears. If it answers that the browser session expired (login_required),
+    call it again with show_window=True and a longer timeout_seconds (e.g. 300): a Chromium window
+    opens for the user to sign in to that organization."""
+    global _client
+    try:
+        t = auth.use_org(org, visible=show_window, timeout_s=timeout_seconds)
+    except auth.AccountError as e:
+        return f"ORGANIZATION NOT SELECTED: {e}"
+    except auth.NeedsLogin as e:
+        return (f"could not switch organization: {e}. If the browser session expired, retry with "
+                "show_window=True so the user can sign in.")
+    except Exception as e:
+        return f"tool error: {type(e).__name__}: {e}"
+    _client = None  # drop cached company / partner data from the previous org
+    c = t.claims()
+    return (f"Now working in org '{c.get('http://sps/org-name')}' (account '{auth.active()}', this session "
+            f"only). Token valid for {int(t.seconds_left)}s; refresh token stored: {bool(t.refresh_token)}.")
+
+
 @mcp.tool()
 def sps_login(timeout_seconds: int = 300, add_account: bool = False, account: str = "") -> str:
     """Open a Chromium window on the user's screen showing the real SPS Commerce login page.
@@ -110,7 +167,14 @@ def sps_login(timeout_seconds: int = 300, add_account: bool = False, account: st
     add_account=True: sign in to another SPS user / organization in a fresh browser profile; it is
     saved alongside the existing accounts, which stay logged in. account=<saved name>:
     re-authenticate that saved account instead of the active one. To merely switch between
-    already-saved accounts use sps_use_account, which needs no browser."""
+    already-saved accounts use sps_use_account, which needs no browser. The login lands in one
+    organization; when the user belongs to several, the result lists them: ask the user which one
+    they want and switch with sps_use_org.
+    Background login: when SPS_EMAIL and SPS_PASSWORD are configured (environment or
+    ~/.config/sps-mcp/.env), the sign-in is done headlessly with them and no window opens; the
+    window only appears as a fallback, and the result says why the background attempt failed.
+    The environment login is only ever used for that user's own accounts; an account saved for
+    another SPS user still signs in through the window."""
     global _client
     try:
         t = auth.login(timeout_s=timeout_seconds, add_account=add_account, account=account)
@@ -120,7 +184,9 @@ def sps_login(timeout_seconds: int = 300, add_account: bool = False, account: st
     c = t.claims()
     return (f"Logged in as org '{c.get('http://sps/org-name')}' (account '{auth.active()}', now active in this "
             f"session). Token valid for {int(t.seconds_left)}s; refresh token stored: {bool(t.refresh_token)}. "
-            f"Saved accounts: {[a['account'] for a in auth.list_accounts()]}.")
+            f"Saved accounts: {[a['account'] for a in auth.list_accounts()]}."
+            + (f" Background login was tried first and failed ({auth.background_note}), so the window was used."
+               if auth.background_note else "") + _orgs_note())
 
 
 @mcp.tool()
